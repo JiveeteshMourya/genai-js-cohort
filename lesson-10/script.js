@@ -1,152 +1,310 @@
-const { parse } = require("dotenv");
-
-console.log("Hey There");
-
 const state = {
-    currentAudioObj: null,
+  currentAudioObj: null,
+  audioQueue: [],
+  isPlaying: false,
+  playbackSession: 0,
 };
 
-// generator function
+const BARGE_IN = {
+  rmsThreshold: 0.1,
+  consecutiveFrames: 5,
+};
+
 async function* llmStreaming(userText = '') {
-    const response = await fetch('https://api.openai.com/v1/response', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${API_KEY}`,
-        },
-        body: JSON.stringify({
-            model: 'gpt-5.6-luna',
-            input: userText,
-            stream: true,
-        }),
-    });
+  const response = await fetch('https://api.openai.com/v1/responses', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: 'gpt-5.6-luna',
+      input: `You are a part of Speech To Text and Text To Speech Pipeline.
+      Alwats make sure while streaming to answer in sentences so that ist easiler for me to convert them to Speech as soon as sentence competes.
+      User Query:
+      ${userText}
+      `,
+      stream: true,
+    }),
+  });
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let textContent = '';
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let textContent = '';
+  let sentenceBuffer = '';
 
-    while(true) {
-        const {value, done} = await reader.read();
-        if(done) break;
+  function takeSentences(text) {
+    const sentences = [];
+    let rest = text;
 
-        buffer += decoder.decode(value, {stream: true});
-        const events = buffer.split('\n\n');
-        buffer = events.pop() ?? '';
-
-        for (const event of events) {
-            const payload = event
-                .split('\n')
-                .filer((line) => line.startsWith('data: '))
-                .map((line) => line.slice(6))
-                .join('\n')
-
-            if (!payload || payload === '[DONE]') continue;
-
-            const parsed = JSON.parse(payload);
-
-            if(parse.type === 'response.output_text.delta') {
-                textContent += parsed.delta;
-                yield {textContent, isFinal: false, delta: parsed.delta};
-            }
-
-            if(parsed.type === 'response.output_text.done') {
-                textContent = parsed.text ?? textContent;
-                yield {textContent, isFinal: true, delta: parsed.delta};
-            }
-        }
+    while (true) {
+      const end = rest.search(/[.?]/);
+      if (end === -1) break;
+      const sentence = rest.slice(0, end + 1).trim();
+      rest = rest.slice(end + 1);
+      if (sentence) sentences.push(sentence);
     }
+
+    return { sentences, rest };
+  }
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const events = buffer.split('\n\n');
+    buffer = events.pop() ?? '';
+
+    for (const event of events) {
+      const payload = event
+        .split('\n')
+        .filter((line) => line.startsWith('data: '))
+        .map((line) => line.slice(6))
+        .join('\n');
+
+      if (!payload || payload === '[DONE]') continue;
+
+      const parsed = JSON.parse(payload);
+
+      if (parsed.type === 'response.output_text.delta') {
+        textContent += parsed.delta;
+        sentenceBuffer += parsed.delta;
+
+        const { sentences, rest } = takeSentences(sentenceBuffer);
+        sentenceBuffer = rest;
+
+        for (const sentence of sentences) {
+          yield { textContent, isFinal: false, delta: sentence };
+        }
+      }
+
+      if (parsed.type === 'response.output_text.done') {
+        textContent = parsed.text ?? textContent;
+      }
+    }
+  }
+
+  const leftover = sentenceBuffer.trim();
+  if (leftover) {
+    yield { textContent, isFinal: true, delta: leftover };
+  }
+}
+
+async function llm(userText = '') {
+  const response = await fetch('https://api.openai.com/v1/responses', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: 'gpt-5.6-luna',
+      input: userText,
+    }),
+  });
+
+  const data = await response.json();
+
+  const textOutput = data.output
+    .flatMap((item) => item.content ?? [])
+    .find((content) => content.type === 'output_text');
+
+  return textOutput?.text ?? '';
+}
+
+// async function bgWorker() {
+//   while (true) {
+//     if (state.audioQueue && state.audioQueue.length > 0) {
+//       const audioBlob = state.audioQueue.shift();
+//       const audioUrl = URL.createObjectURL(audioBlob);
+//       const audio = new Audio(audioUrl);
+//       await audio.play();
+//       audio.onended = () => {
+//         URL.revokeObjectURL(audioUrl);
+//       };
+//     }
+//   }
+// }
+
+async function speak(text = '') {
+  const session = state.playbackSession;
+  const response = await fetch('https://api.openai.com/v1/audio/speech', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: 'gpt-4o-mini-tts',
+      voice: 'coral',
+      input: text,
+      instructions: 'Speak in a cheerful, warm and natural tone.',
+    }),
+  });
+
+  const audioBlob = await response.blob();
+  if (session !== state.playbackSession) return;
+
+  state.audioQueue.push(audioBlob);
+
+  if (state.isPlaying) return;
+
+  state.isPlaying = true;
+  try {
+    while (state.audioQueue.length > 0 && session === state.playbackSession) {
+      const queuedBlob = state.audioQueue.shift();
+      const audioUrl = URL.createObjectURL(queuedBlob);
+      const audio = new Audio(audioUrl);
+
+      await new Promise((resolve, reject) => {
+        const clearCurrent = () => {
+          if (state.currentAudioObj?.audio === audio) {
+            state.currentAudioObj = null;
+          }
+          URL.revokeObjectURL(audioUrl);
+        };
+
+        state.currentAudioObj = { audio, audioUrl, resolve, reject };
+
+        audio.onended = () => {
+          clearCurrent();
+          resolve();
+        };
+        audio.onerror = () => {
+          clearCurrent();
+          reject(audio.error ?? new Error('Audio playback failed'));
+        };
+        audio.play().catch(reject);
+      });
+    }
+  } finally {
+    state.isPlaying = false;
+  }
+
+  //   const audioUrl = URL.createObjectURL(audioBlob);
+  //   const audio = new Audio(audioUrl);
+
+  //   state.currentAudioObj = {
+  //     audioUrl,
+  //     audio,
+  //   };
+
+  //   await audio.play();
+  //   audio.onended = () => {
+  //     state.currentAudioObj = null;
+  //     URL.revokeObjectURL(audioUrl);
+  //   };
+}
+
+function interruptPlayback() {
+  state.playbackSession += 1;
+
+  if (state.currentAudioObj) {
+    const { audio, audioUrl, resolve } = state.currentAudioObj;
+    audio.onended = null;
+    audio.onerror = null;
+    audio.pause();
+    audio.src = '';
+    URL.revokeObjectURL(audioUrl);
+    state.currentAudioObj = null;
+    resolve?.();
+  }
+
+  state.audioQueue = [];
+}
+
+function isAgentSpeaking() {
+  return (
+    Boolean(state.currentAudioObj) ||
+    state.isPlaying ||
+    state.audioQueue.length > 0
+  );
+}
+
+function getMicRms(analyser, samples) {
+  analyser.getByteTimeDomainData(samples);
+
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const normalized = (samples[i] - 128) / 128;
+    sum += normalized * normalized;
+  }
+
+  return Math.sqrt(sum / samples.length);
+}
+
+async function startBargeInMonitor() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
+  });
+
+  const audioContext = new AudioContext();
+  const source = audioContext.createMediaStreamSource(stream);
+  const analyser = audioContext.createAnalyser();
+  analyser.fftSize = 2048;
+  analyser.smoothingTimeConstant = 0.3;
+  source.connect(analyser);
+
+  if (audioContext.state === 'suspended') {
+    await audioContext.resume();
+  }
+
+  const samples = new Uint8Array(analyser.fftSize);
+  let loudFrames = 0;
+
+  function tick() {
+    const rms = getMicRms(analyser, samples);
+
+    if (isAgentSpeaking() && rms >= BARGE_IN.rmsThreshold) {
+      loudFrames += 1;
+      if (loudFrames >= BARGE_IN.consecutiveFrames) {
+        console.log('🛑 Barge-in from mic level', rms.toFixed(3));
+        interruptPlayback();
+        loudFrames = 0;
+      }
+    } else {
+      loudFrames = 0;
+    }
+
+    requestAnimationFrame(tick);
+  }
+
+  requestAnimationFrame(tick);
 }
 
 async function main() {
-    // Speech to Text
-    const SpeechRecognition = window.SpeechRecognition;
-    const speechRecognition = new SpeechRecognition();
-    // console.log(SpeechRecognition);
+  const SpeechRecognition = window.SpeechRecognition;
 
-    speechRecognition.continuous = true;
-    speechRecognition.interimResults = false;
-    speechRecognition.maxAlternatives = 1;
+  const speechRecognition = new SpeechRecognition();
 
-    speechRecognition.onStart = function () {
-        console.log('🎙️ SpeechRecognition has started');
-    };
+  speechRecognition.continuous = true;
+  speechRecognition.interimResults = false;
+  speechRecognition.maxAlternatives = 1;
 
-    speechRecognition.onResult = async function (event) {
-        const transcript = event.results[event.results.length - 1][0].transcript;
-        console.log("User: ", transcript);
+  speechRecognition.onstart = function () {
+    console.log('🎤 SpeechRecognition has started');
+  };
 
-        if (state.currentAudioObj) {
-            state.currentAudioObj.audio.pause();
-            URL.revokeObjectURL(state.currentAudioObj.audioUrl);
-        }
+  speechRecognition.onresult = async function (event) {
+    const transcript = event.results[event.results.length - 1][0].transcript;
+    console.log('User:', transcript);
 
-        // const textResponse = await llm(transcript);
-        // console.log(`Agent: ${textResponse}`);
-        // await speak(textResponse);
+    interruptPlayback();
 
-        for await (const chunk of llmStreaming(transcript)) {
-            console.log('Agent chunks: ', chunk.delta);
-            speak(chunk.delta);
-        }
-    };
+    for await (const chunk of llmStreaming(transcript)) {
+      console.log('Agent chunk:', chunk.delta);
+      speak(chunk.delta);
+    }
+  };
 
-    speechRecognition.start();
+  await startBargeInMonitor();
+  speechRecognition.start();
 }
 
 main();
-
-async function llm(userText = "") {
-    const response = await fetch('https://api.openai.com/v1/responses', {
-        method: "POST",
-        headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${API_KEY}`,
-        },
-        body: JSON.stringify({
-            model: 'gpt-5.6-luna',
-            input: userText
-        }),
-    });
-
-    const data = await response.json();
-
-    const textOutput = data.output
-        .flatMap((item) => item.content ?? [])
-        .find((content) => content.type === 'output_text');
-
-    return textOutput?.text ?? '';
-};
-
-async function speak(text = "") {
-    const response = await fetch('https://api.openai.com/v1/audio/speech', {
-        method: 'POST',
-        headers: {
-            'Content-Type': "application/json",
-            Authorization: `Bearer ${API_KEY}`,
-        },
-        body: JSON.stringify({
-            model: "gpt-4o-mini-tts",
-            voice: "coral",
-            input: text,
-            instructions: "Speak in a cheerful and positive tone."
-        })
-    });
-
-    const audioBlob = await response.blob();
-
-    // steps to play audio
-    const audioUrl = URL.createObjectURL(audioBlob);
-    const audio = new Audio(audioUrl);
-    state.currentAudioObj = {
-        audioUrl,
-        audio
-    };
-
-    await audio.play();
-    audio.onended = () => {
-        state.currentAudioObj = null;
-        URL.revokeObjectURL(audioUrl);
-    };
-}
-
